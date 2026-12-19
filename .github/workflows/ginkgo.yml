@@ -1,0 +1,86 @@
+name: Ginkgo
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Build Ginkgo balanced
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev device-tree-compiler zip libncurses-dev binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi python-is-python3
+          repo=LineageOS/android_kernel_xiaomi_sm6125
+          sha=$(curl -fsSL --retry 3 https://api.github.com/repos/$repo/commits/44758a7220f2 | jq -er .sha)
+          [[ $sha =~ ^44758a7220f2[0-9a-f]{28}$ ]]
+          git init kernel
+          git -C kernel fetch --depth 1 https://github.com/$repo.git "$sha"
+          git -C kernel checkout --detach FETCH_HEAD
+          mkdir release
+          echo "Kernel $sha" > release/sources.txt
+          git init toolchain
+          git -C toolchain remote add origin https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
+          git -C toolchain sparse-checkout set clang-r563880c
+          git -C toolchain fetch --depth=1 --filter=blob:none origin f8439f0628d799092dd07df440a6334cab28939c
+          git -C toolchain checkout --detach FETCH_HEAD
+          export PATH="$PWD/toolchain/clang-r563880c/bin:$PATH"
+          clang --version | tee -a release/sources.txt
+          grep -q r563880c release/sources.txt
+          cd kernel
+          export ARCH=arm64 SUBARCH=arm64
+          args=(O=out LLVM=1 LLVM_IAS=1 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip HOSTCC=clang HOSTCXX=clang++ CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- DTC_EXT=/usr/bin/dtc)
+          build() { make "${args[@]}" "$@"; }
+          build vendor/trinket-perf_defconfig vendor/xiaomi-trinket.config vendor/ginkgo.config
+          cfg() { scripts/config --file out/.config "$@"; }
+          cfg -e NO_HZ_IDLE -d HZ_PERIODIC -d NO_HZ_FULL -e SECURITY_SELINUX -e SECCOMP -e SECCOMP_FILTER -e CC_STACKPROTECTOR_STRONG
+          # Retain vendor HZ
+          
+          build olddefconfig
+          for opt in SECURITY_SELINUX SECCOMP SECCOMP_FILTER NO_HZ_IDLE  ; do
+            grep -qx "CONFIG_$opt=y" out/.config || { echo "Missing $opt"; exit 1; }
+          done
+          grep -Eq '^CONFIG_(CC_)?STACKPROTECTOR_STRONG=y$' out/.config
+          build -j"$(nproc)" Image.gz
+          grep -q '4.14.357' out/include/config/kernel.release
+          cp out/.config ../release/kernel.config
+          cd ..
+          git clone --depth 1 https://github.com/osm0sis/AnyKernel3.git ak
+          git -C ak rev-parse HEAD >> release/sources.txt
+          cp kernel/out/arch/arm64/boot/Image.gz ak/
+          cd ak
+          gzip -t Image.gz
+          cat > anykernel.sh <<'AK'
+          properties() { '
+          kernel.string=Ginkgo balanced 4.14.357 experimental
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=1
+          device.name1=ginkgo
+          supported.versions=16
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+          BLOCK=/dev/block/by-name/boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=0;
+          . tools/ak3-core.sh;
+          [ -b "$BLOCK" ] || abort "No boot partition";
+          split_boot;
+          [ -n "$SPLITIMG" ] || abort "Missing split image directory";
+          [ -s "$SPLITIMG/dtb" ] || [ -s "$SPLITIMG/boot.img-dtb" ] || abort "Expected separate DTB";
+          flash_boot;
+          AK
+          zip -r9 ../release/Ginkgo-balanced.zip META-INF tools anykernel.sh Image.gz
+          cd ../release
+          sha256sum *.zip | tee SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Ginkgo
+          path: release/
+          if-no-files-found: error
